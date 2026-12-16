@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# textto: live AI agent sessions (Claude Code, Codex, Antigravity) message each other, on one
+# textto: live AI agent sessions (Claude Code, Codex, Antigravity, pi) message each other, on one
 # machine or across machines linked over SSH. End-to-end encrypted, and stateless:
 # everything lives in one daemon's memory per machine, nothing is written to disk.
 # Stop it, or lose a link, and what it knew is simply gone.
@@ -10,8 +10,8 @@
 #
 # Every caller is identified by its process: the address is node/<pid>, e.g.
 # server/12345. Names are aliases: node/tmux-session/agent for claude, codex or
-# agy in tmux (e.g. server/work/claude), node/folder/program otherwise, or one picked
-# with rename. Claude/Codex/agy in tmux get messages typed in ("delivered"); any other
+# agy or pi in tmux (e.g. server/work/claude), node/folder/program otherwise, or one picked
+# with rename. Claude/Codex/agy/pi in tmux get messages typed in ("delivered"); any other
 # caller gets them in its mailbox ("queued"), registered on its first textto call.
 #
 # Setup
@@ -64,6 +64,13 @@
 #                                   (/usage, codex /status) typed into its pane while
 #                                   it is idle; kept 5 min (--fresh: check again).
 #                                   Busy ones are checked once idle: ask again later
+#   textto model low|high WHO[,WHO...]
+#                                   admin only (gpu-admin): put claude, codex or agy agents in
+#                                   tmux on a cheaper model (low: claude-sonnet-5-5, codex
+#                                   GPT-6.1-Sol at low effort, agy gemini-3.8-flash-medium) or
+#                                   back to normal (high). WHO: claude/codex/agy, a node or an
+#                                   address, never empty. Typed in only while the agent is idle
+#                                   (not working, no draft, user not typing); else "not switched"
 #   textto unread                   your unread count, quietly (fits a statusline)
 #   textto rename NAME              become node/NAME (fails if taken); "" resets
 #   textto me | log [--follow]      who you are, mode, unread | this node's recent log
@@ -75,11 +82,11 @@
 # your user (and whoever runs textto) at once, with the command and its output.
 set -euo pipefail
 
-VERSION=2026111101          # yyyymmddnn; connect-ssh never replaces a newer copy
+VERSION=2026121001          # yyyymmddnn; connect-ssh never replaces a newer copy
 BIN="$HOME/.textto/textto"
 RUN="/tmp/textto-$(id -u)"  # sockets only, while the daemon runs
 SOCK="$RUN/d.sock"
-AGENTS=${TT_AGENTS:-"claude codex agy"}  # programs that count as agent sessions
+AGENTS=${TT_AGENTS:-"claude codex agy pi"}  # programs that count as agent sessions
 
 die() { echo "textto: $*" >&2; exit 1; }
 usage() { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$BIN" 2> /dev/null \
@@ -107,11 +114,14 @@ import crypto from 'node:crypto'
 import { execFile, execFileSync, spawn } from 'node:child_process'
 import { promisify } from 'node:util'
 
-const run = promisify(execFile)
+const execP = promisify(execFile)
+// Every child gets a deadline: a hung tmux/ps/lsof would otherwise hold its pane's queue
+// (and every message typed behind it) forever.
+const run = (cmd, args, opts) => execP(cmd, args, { timeout: 15_000, killSignal: 'SIGKILL', ...opts })
 const SELF = process.env.TT_NODE
 const RUN = process.env.TT_RUN
 const SOCK = path.join(RUN, 'd.sock'), LINK_SOCK = path.join(RUN, 'l.sock')
-const AGENTS = (process.env.TT_AGENTS || 'claude codex agy').split(/\s+/).filter(Boolean)
+const AGENTS = (process.env.TT_AGENTS || 'claude codex agy pi').split(/\s+/).filter(Boolean)
 const MAX_HOPS = 8
 const MAIL_BYTES = 256 * 1024
 const MAIL_MS = 24 * 3600_000
@@ -256,6 +266,7 @@ function onLinkMessage(link, m) {
   if (m.t === 'req') {
     const work = m.op === 'relay' ? route(m.args) : m.op === 'who' ? rows(m.args?.seen ?? [])
       : m.op === 'usage' ? usageRows(m.args?.seen ?? [], (m.args?.targets ?? []).filter(t => typeof t === 'string'), !!m.args?.fresh)
+      : m.op === 'model' && ['low', 'high'].includes(m.args?.tier) ? modelRows(m.args?.seen ?? [], (m.args?.targets ?? []).filter(t => typeof t === 'string'), m.args.tier)
       : Promise.reject(new Error(`unknown op ${m.op}`))
     Promise.resolve(work).then(value => link.send({ t: 'res', id: m.id, ok: true, value }),
       e => link.send({ t: 'res', id: m.id, ok: false, error: e.message }))
@@ -570,6 +581,12 @@ const plain = l => l.replace(/\x1b\[[0-9;]*m/g, '')
 // prompt is shown dimmed (ESC[2m) in an empty box: not a draft.
 async function inputLine(a) {
   const screen = (await run('tmux', ['capture-pane', '-p', '-e', '-t', a.pane])).stdout.split('\n')
+  if (a.prog === 'pi') {  // pi has no prompt mark: its input is whatever sits between the last two rules above the footer
+    const rules = screen.map((l, i) => /^─{10,}$/.test(plain(l).trim()) ? i : -1).filter(i => i >= 0)
+    if (rules.length < 2) return { screen: screen.map(plain), text: null, texts: [] }
+    const texts = screen.slice(rules.at(-2) + 1, rules.at(-1)).map(l => plain(l).trim()).filter(Boolean)
+    return { screen: screen.map(plain), text: texts.at(-1) ?? '', texts }
+  }
   const texts = screen.filter(l => (PROMPT[a.prog] ?? CLAUDE_PROMPT).test(plain(l)))
     .map(l => plain(l.replace(/\x1b\[2m.*?(\x1b\[(0|22)?m|$)/g, '')).slice(1).trim())
   return { screen: screen.map(plain), text: texts.at(-1) ?? null, texts }
@@ -858,20 +875,72 @@ function working(a, screen, typed = false) {
   while (s.length && !s.at(-1).trim()) s.pop()
   return !!re && re.test(s.slice(typed ? -16 : -8).join('\n'))
 }
-// A panel left open because the agent got busy meanwhile: close it once it is idle.
-function closeLater(a, u, until = Date.now() + 5 * 60_000) {
-  setTimeout(() => onPane(a, async () => {
-    if (!agents.has(a.pid)) return
+// The agent's own usage panel is on its visible screen. Both its tab bar (mark) and its close
+// hint must show, so an unrelated "Esc to cancel" dialog is never mistaken for it.
+const panelOpen = (u, screen) => !!u.close && u.close.test(screen.join('\n')) && u.mark.test(screen.join('\n'))
+// Closes a panel and checks it is gone: one Escape at a time (two in a row open Claude's
+// rewind menu), never while the agent works (Esc interrupts it). True once it is closed.
+async function closePanel(a, u, tries = 4) {
+  for (let i = 0; i < tries; i++) {
     const screen = await capture(a, 0)
-    if (!u.close.test(screen.join('\n'))) return
-    if (working(a, screen) || Date.now() > until) return Date.now() > until ? event(`usage: ${aliasOf(a.pid)}'s ${u.cmd} panel is still open`) : closeLater(a, u, until)
+    if (!panelOpen(u, screen)) return true
+    if (working(a, screen)) return false
     await run('tmux', ['send-keys', '-t', a.pane, 'Escape'])
-    event(`usage: closed ${aliasOf(a.pid)}'s ${u.cmd} panel`)
-  }).catch(() => {}), 2000)
+    await sleep(900)
+  }
+  return !panelOpen(u, await capture(a, 0))
 }
+// A panel left open (the agent got busy, or Escape did not land): try again until it is gone.
+function closeLater(a, u, until = Date.now() + 30 * 60_000) {
+  setTimeout(() => onPane(a, async () => {
+    if (!agents.has(a.pid) || !panelOpen(u, await capture(a, 0))) return
+    if (await closePanel(a, u)) return event(`usage: closed ${aliasOf(a.pid)}'s ${u.cmd} panel`)
+    if (Date.now() > until) return event(`usage: ${aliasOf(a.pid)}'s ${u.cmd} panel is still open`)
+    closeLater(a, u, until)
+  }).catch(() => closeLater(a, u, until)), 3000)
+}
+// Safety net, whatever left a panel open (a failed check, a restarted daemon, a lost key): an
+// agent whose usage panel has stayed open for two sweeps, idle and not being checked, gets it closed.
+const stalePanel = new Map()  // pid -> when a panel was first seen open
+setInterval(async () => {
+  for (const a of [...agents.values()]) {
+    const u = USAGE[a.prog]
+    if (!u?.close || a.kind !== 'tmux' || checking.has(a.pid)) { stalePanel.delete(a.pid); continue }
+    try {
+      const screen = await capture(a, 0)
+      if (!panelOpen(u, screen)) { stalePanel.delete(a.pid); continue }
+      const since = stalePanel.get(a.pid) ?? Date.now()
+      stalePanel.set(a.pid, since)
+      if (Date.now() - since < 25_000 || working(a, screen) || await userBusy(a)) continue
+      stalePanel.delete(a.pid)
+      if (await onPane(a, () => closePanel(a, u))) event(`usage: closed a ${u.cmd} panel left open in ${aliasOf(a.pid)}`)
+    } catch {}
+  }
+}, 20_000)
 
 const capture = async (a, back = 300) => (await run('tmux', ['capture-pane', '-p', '-S', `-${back}`, '-t', a.pane])).stdout.split('\n').map(l => l.trimEnd())
 const count = (lines, re) => lines.filter(l => re.test(l)).length
+// Types a slash command into an idle agent's input line without sending it. If it did not land
+// there, or the agent got busy meanwhile, takes back exactly what was typed and throws.
+async function typeCmd(a, cmd) {
+  const u = USAGE[a.prog]
+  await run('tmux', ['send-keys', '-t', a.pane, '-l', cmd])
+  // The input line holds it (a completion menu may show below it, as in agy). A
+  // heavy session can take seconds to show what was typed: wait up to 3 s.
+  let texts = [], screen = []
+  for (let i = 0; i < 10 && !texts.includes(cmd); i++) { await sleep(300); ({ texts, screen } = await inputLine(a)) }
+  const busyNow = working(a, screen, true)
+  if (texts.includes(cmd) && !busyNow) return
+  let gone = false
+  for (let i = 0; i < 10 && !gone; i++) {
+    if ((await inputLine(a)).texts.some(t => t.endsWith(cmd))) {
+      await run('tmux', ['send-keys', '-t', a.pane, ...Array(cmd.length).fill('BSpace')])
+      gone = true
+    } else await sleep(300)
+  }
+  if (!gone) event(`typed ${cmd} into ${aliasOf(a.pid)} but never saw it in its input line; check it is not left there`)
+  throw new Error(busyNow ? 'it started working' : `could not type ${cmd} into its input line`)
+}
 async function checkUsage(a) {
   const u = USAGE[a.prog]
   return onPane(a, async () => {
@@ -879,44 +948,32 @@ async function checkUsage(a) {
     if (!why) { await sleep(1500); why = await cannotCheck(a) }  // idle twice in a row, not between two steps
     if (why) throw new Error(why)
     const before = count(await capture(a), u.mark)
-    await run('tmux', ['send-keys', '-t', a.pane, '-l', u.cmd])
-    // The input line holds it (a completion menu may show below it, as in agy). A
-    // heavy session can take seconds to show what was typed: wait up to 3 s.
-    let texts = [], screen = []
-    for (let i = 0; i < 10 && !texts.includes(u.cmd); i++) { await sleep(300); ({ texts, screen } = await inputLine(a)) }
-    const busyNow = working(a, screen, true)
-    if (!texts.includes(u.cmd) || busyNow) {  // not where it should be, or it got busy: take back exactly what was typed
-      let gone = false
-      for (let i = 0; i < 10 && !gone; i++) {
-        if ((await inputLine(a)).texts.some(t => t.endsWith(u.cmd))) {
-          await run('tmux', ['send-keys', '-t', a.pane, ...Array(u.cmd.length).fill('BSpace')])
-          gone = true
-        } else await sleep(300)
-      }
-      if (!gone) event(`usage: typed ${u.cmd} into ${aliasOf(a.pid)} but never saw it in its input line; check it is not left there`)
-      throw new Error(busyNow ? 'it started working' : `could not type ${u.cmd} into its input line`)
+    await typeCmd(a, u.cmd)
+    try { await run('tmux', ['send-keys', '-t', a.pane, 'Enter']) }
+    catch (e) {  // never leave the typed command as a draft in the agent's input line
+      await run('tmux', ['send-keys', '-t', a.pane, ...Array(u.cmd.length).fill('BSpace')]).catch(() => {})
+      throw e
     }
-    await run('tmux', ['send-keys', '-t', a.pane, 'Enter'])
     let got = { rows: [] }, last = '', same = 0, costOnly = false
-    for (let i = 0; i < 30; i++) {  // up to 12 s, until the new panel's numbers stay the same for 3 reads
-      await sleep(400)
-      const lines = await capture(a)
-      if (count(lines, u.mark) <= before) continue
-      const at = lines.findLastIndex(l => u.mark.test(l))
-      got = u.parse(lines.slice(at))
-      costOnly = /Total cost:/.test(lines.slice(at).join('\n'))
-      const now = JSON.stringify(got)
-      same = now === last ? same + 1 : 0
-      if (got.rows.length && same >= 2) break
-      last = now
-    }
-    // Close the panel, only if it is what is on screen: Esc elsewhere could interrupt.
-    if (u.close) {
-      const screen = await capture(a, 0)
-      if (u.close.test(screen.join('\n'))) {
-        if (working(a, screen)) closeLater(a, u)
-        else { await run('tmux', ['send-keys', '-t', a.pane, 'Escape']); await sleep(500) }
+    const dead = Date.now() + 45_000
+    try {
+      for (let i = 0; i < 30 && Date.now() < dead; i++) {  // up to 12 s, until the new panel's numbers stay the same for 3 reads
+        await sleep(400)
+        const lines = await capture(a)
+        if (count(lines, u.mark) <= before) continue
+        const at = lines.findLastIndex(l => u.mark.test(l))
+        got = u.parse(lines.slice(at))
+        costOnly = /Total cost:/.test(lines.slice(at).join('\n'))
+        const now = JSON.stringify(got)
+        same = now === last ? same + 1 : 0
+        if (got.rows.length && same >= 2) break
+        last = now
       }
+    } finally {
+      // However the read ended (numbers, no numbers, an error), the panel must not be left open:
+      // it swallows everything typed into the pane afterwards. Closed only if it is what is on
+      // screen (Esc elsewhere could interrupt), checked, and retried later if the agent is busy.
+      if (u.close && !(await closePanel(a, u).catch(() => false))) closeLater(a, u)
     }
     if (!got.rows.length) {
       throw new Error(costOnly ? `its ${u.cmd} panel shows session cost only, no quota windows (that login has no plan limits)` : `no usage numbers in its ${u.cmd} panel`)
@@ -982,12 +1039,99 @@ async function usageReport(me, q) {
     '\n(% left of each quota window; agents on one account share it)\n'
 }
 
+// ---- model: put claude, codex or agy agents in tmux on a cheaper model, or back, by typing
+// their own model command into the pane while they are idle (never mid-turn). Only the admin
+// session may ask (TT_MODEL_ADMIN, a regexp on its alias; default gpu-admin). Claude and agy
+// take the name as an argument; codex has a picker (model, then reasoning level), driven by
+// the digit of the row and "s" (this session only). "high" is the normal setup.
+const MODEL_ADMIN = new RegExp(process.env.TT_MODEL_ADMIN ?? '(^|/)gpu-admin(/|$)')
+const MODEL = {
+  claude: { low: 'claude-sonnet-5-5', high: 'default', done: /(Set model to|Kept model as) /i },
+  agy: { low: 'gemini-3.8-flash-medium', high: 'gemini-4-argon-medium', done: /(Model set to|Model already set to) /i },
+  codex: { low: { model: /GPT-6\.1-Sol/, effort: 1 }, high: { model: /GPT-6\.1-Sol/, effort: 2 }, done: /Model changed to/ },
+}
+// Claude Code saves "/model X" as the default for new sessions too, so remember the one in
+// settings.json before the first "low" and put it back on "high".
+let claudeWas
+function claudeModel(tier, m) {
+  const file = path.join(os.homedir(), '.claude', 'settings.json')
+  if (tier === 'low') {
+    if (claudeWas === undefined) { try { const cur = JSON.parse(fs.readFileSync(file, 'utf8')).model ?? null; claudeWas = cur === m.low ? null : cur } catch { claudeWas = null } }
+    return m.low
+  }
+  const back = claudeWas ?? m.high
+  claudeWas = undefined
+  return back
+}
+const screenText = async a => (await capture(a, 0)).join('\n')
+async function waitScreen(a, re, what) {
+  for (let i = 0; i < 20; i++) { await sleep(300); const t = await screenText(a); if (re.test(t)) return t }
+  throw new Error(`${what} did not show`)
+}
+async function pickCodex(a, want) {
+  const keys = (...k) => run('tmux', ['send-keys', '-t', a.pane, ...k])
+  await typeCmd(a, '/model'); await keys('Enter')
+  try {
+    const row = (await waitScreen(a, /Select Model and Effort/, 'its model picker')).split('\n')
+      .map(l => l.match(/^\s*[›>]?\s*(\d+)\.\s+(.+)$/)).find(m => m && want.model.test(m[2]))
+    if (!row) throw new Error(`no ${want.model} row in its model picker`)
+    await keys(row[1])
+    const rows = (await waitScreen(a, /Select Reasoning Level/, 'its reasoning picker')).split('\n')
+    const at = Number(rows.map(l => l.match(/^\s*[›>]\s*(\d+)\./)).find(Boolean)?.[1])
+    if (!at) throw new Error('cannot see the cursor in its reasoning picker')
+    await keys(...Array(Math.abs(want.effort - at)).fill(want.effort > at ? 'Down' : 'Up'), 's')
+  } catch (e) { await keys('Escape'); throw e }
+}
+async function setModel(a, tier) {
+  const m = MODEL[a.prog]
+  return onPane(a, async () => {
+    let why = await cannotCheck(a)
+    if (!why) { await sleep(1500); why = await cannotCheck(a) }
+    if (why) throw new Error(why)
+    const before = count(await capture(a), m.done)
+    if (a.prog === 'codex') await pickCodex(a, m[tier])
+    else {
+      const name = a.prog === 'claude' ? claudeModel(tier, m) : m[tier]
+      await typeCmd(a, `/model ${name}`); await run('tmux', ['send-keys', '-t', a.pane, 'Enter'])
+    }
+    for (let i = 0; i < 20; i++) {
+      await sleep(400)
+      const lines = await capture(a)
+      if (count(lines, m.done) > before) return lines.findLast(l => m.done.test(l)).trim()
+    }
+    throw new Error('typed it, but saw no confirmation on screen; check the pane')
+  })
+}
+async function modelRows(seen, targets, tier) {
+  const mine = [...agents.values()].filter(a => MODEL[a.prog] && a.kind === 'tmux' && wanted_(a, targets))
+  const out = await Promise.all(mine.map(async a => {
+    const row = text => ({ name: aliasOf(a.pid), id: idOf(a.pid), text })
+    try { return row(`${tier}: ${await setModel(a, tier)}`) } catch (e) { return row(`not switched: ${e.message}`) }
+  }))
+  const path_ = [...seen, SELF]
+  await Promise.all([...links.values()].filter(l => !path_.includes(l.node)).map(async l => {
+    try { out.push(...await l.call('model', { seen: path_, targets, tier }, 60_000)) }
+    catch (e) { out.push({ name: `${l.node}/*`, id: '', text: /unknown op/.test(e.message) ? `textto ${versionOf(l.node) || '(unversioned)'} there has no model; update it` : e.message }) }
+  }))
+  return out
+}
+async function modelReport(me, q) {
+  if (!me || !MODEL_ADMIN.test(aliasOf(me.pid))) return { code: 403, text: 'failed: only the admin session (gpu-admin) may switch models\n' }
+  const targets = (q.targets ?? '').split(',').filter(Boolean), done = new Set()
+  if (!['low', 'high'].includes(q.tier)) return { code: 422, text: 'failed: tier is low or high\n' }
+  if (!targets.length) return { code: 422, text: 'failed: name who: claude, codex, agy, a node or an address\n' }
+  const all = (await modelRows([], targets, q.tier)).filter(r => !done.has(r.id || r.name) && done.add(r.id || r.name)).filter(r => r.id !== idOf(me.pid)).sort((a, b) => a.name.localeCompare(b.name))
+  if (!all.length) return { code: 200, text: `(no claude, codex or agy agents in tmux matching ${targets.join(',')})\n` }
+  const w = Math.max(...all.map(r => r.name.length))
+  return { code: 200, text: all.map(r => `${r.name.padEnd(w)}  ${r.text}`).join('\n') + '\n' }
+}
+
 // "textto wait": send like send-message, then let every message for this agent
 // flow in (printed as it arrives) until each receiver has sent something back,
 // matched by reply id, address or alias, or until the timeout. Afterwards
 // messages are delivered as usual again.
 async function waitFlow(me, q, body, write, signal) {
-  if (!me) { write("failed: can't detect the sender; run this from inside an agent session (Claude Code, Codex or agy)\n"); return 1 }
+  if (!me) { write("failed: can't detect the sender; run this from inside an agent session (Claude Code, Codex, agy or pi)\n"); return 1 }
   if (!body.trim()) { write('failed: empty message\n'); return 1 }
   if (q.re && !/^[0-9a-f]{1,16}$/.test(q.re)) { write(`failed: bad message id '${q.re}'\n`); return 1 }
   const secs = Math.min(Math.max(Number(q.secs) || 300, 1), 3600)
@@ -1039,7 +1183,7 @@ function status() {
 // ---- local API, for the textto CLI: HTTP on a Unix socket in a 0700 folder
 
 async function handle(method, p, q, body, signal) {
-  const needsMe = ['/whois', '/who', '/send', '/wait', '/mailbox', '/rename', '/mode', '/unread', '/usage'].includes(p)
+  const needsMe = ['/whois', '/who', '/send', '/wait', '/mailbox', '/rename', '/mode', '/unread', '/usage', '/model'].includes(p)
   const me = needsMe ? await identify(q) : null
   switch (`${method} ${p}`) {
     case 'GET /health': return { code: 200, text: `${SELF} ${process.env.TT_VERSION ?? 0}\n` }
@@ -1058,9 +1202,10 @@ async function handle(method, p, q, body, signal) {
     case 'GET /whois': return me ? { code: 200, text: `${aliasOf(me.pid)}  (${idOf(me.pid)})  ${modeText(me)}; ${(mail.get(me.pid) ?? []).length} unread\n` } : { code: 404, text: "can't detect who you are; run this from inside an agent session\n" }
     case 'GET /who': return { code: 200, text: await whoText(me) }
     case 'GET /usage': return { code: 200, text: await usageReport(me, q) }
+    case 'POST /model': return modelReport(me, q)
     case 'GET /status': return { code: 200, text: status() }
     case 'POST /send': {
-      if (!me) return { code: 422, text: "failed: can't detect the sender; run this from inside an agent session (Claude Code, Codex or agy)\n" }
+      if (!me) return { code: 422, text: "failed: can't detect the sender; run this from inside an agent session (Claude Code, Codex, agy or pi)\n" }
       if (!body.trim()) return { code: 422, text: 'failed: empty message\n' }
       if (q.re && !/^[0-9a-f]{1,16}$/.test(q.re)) return { code: 422, text: `failed: bad message id '${q.re}'\n` }
       return send(me, (q.to ?? '').split(',').filter(Boolean), q.re || '', body.replace(/\s+$/, ''), { box: !!q.box, ping: !!q.ping })
@@ -1440,6 +1585,8 @@ case "${1:-}" in
   usage) shift; fresh="" targets=""
     for a in "$@"; do case "$a" in --fresh) fresh=1 ;; *) targets+="${targets:+,}$a" ;; esac; done
     up; call GET "/usage?$(identity)&targets=$(urlencode "$targets")${fresh:+&fresh=1}" ;;
+  model) shift; { [ "${1:-}" = low ] || [ "${1:-}" = high ]; } && [ $# -ge 2 ] || die "usage: textto model low|high WHO[,WHO...]"
+    up; call POST "/model?$(identity)&tier=$1&targets=$(urlencode "$2")" ;;
   send-message|send|wait|ping) cmd=$1; shift
     as="" re="" secs=300 box="" to=""
     words=()
