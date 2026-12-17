@@ -12,7 +12,8 @@
 # server/12345. Names are aliases: node/tmux-session/agent for claude, codex or
 # agy or pi in tmux (e.g. server/work/claude), node/folder/program otherwise, or one picked
 # with rename. Claude/Codex/agy/pi in tmux get messages typed in ("delivered"); any other
-# caller gets them in its mailbox ("queued"), registered on its first textto call.
+# caller gets them in its mailbox ("queued"). Foreground terminal agents are found
+# automatically. Other callers register on their first textto call.
 #
 # Setup
 #   textto start                    start this machine's daemon (TT_NODE=name to
@@ -45,6 +46,10 @@
 #                                   a wait, or read); --peek shows the unread and keeps
 #                                   them. Claude Code and agy get it automatically at
 #                                   their next turn
+#   textto mailbox --wait SECONDS   wait for unread mail without sending anything,
+#                                   then read it (exit 1 on timeout). Useful for Codex
+#                                   outside tmux. Desktop alerts are best effort there
+#                                   (TT_NOTIFY=0 at daemon startup disables alerts).
 #   textto mode [typed | mailbox [MINUTES]]
 #                                   how messages reach you: typed into your tmux pane
 #                                   (the default there; held while your user types or
@@ -56,6 +61,7 @@
 #                                   for when it can't wait: one line typed into TO's
 #                                   pane even in mailbox mode, once its user is idle
 #                                   ("[textto ping from you: text. N unread: ...]").
+#                                   Outside tmux it queues like a message.
 #                                   At most one per 10 min from you to each receiver
 #   textto usage [WHO,...] [--fresh]
 #                                   quota left for claude, codex and agy agents in
@@ -82,7 +88,7 @@
 # your user (and whoever runs textto) at once, with the command and its output.
 set -euo pipefail
 
-VERSION=2026121001          # yyyymmddnn; connect-ssh never replaces a newer copy
+VERSION=2026121702          # yyyymmddnn; connect-ssh never replaces a newer copy
 BIN="$HOME/.textto/textto"
 RUN="/tmp/textto-$(id -u)"  # sockets only, while the daemon runs
 SOCK="$RUN/d.sock"
@@ -340,7 +346,7 @@ function listenLinks() {
 
 // ---- agents on this node, keyed by process id. The canonical address is
 // node/<pid>; names (node/tmux-session/agent, node/folder/program, or one picked
-// with rename) are aliases. Agents in tmux panes are found by a scan; any other
+// with rename) are aliases. Foreground terminal agents are found by a scan; any other
 // caller registers itself on its first textto call. Each lives as long as its process.
 
 const agents = new Map()   // pid -> { pid, prog, kind: 'tmux' | 'mailbox', pane, cwd, info, base }
@@ -404,10 +410,11 @@ async function doScan() {
       '#{pane_id}\t#{session_name}\t#{window_index}\t#{pane_index}\t#{pane_current_path}\t#{pane_tty}'])
     panes = stdout.split('\n').filter(Boolean).map(l => l.split('\t'))
   } catch {}
-  if (panes.length || agents.size) try {
-    procs = (await run('ps', ['-axo', 'pid=,ppid=,tty=,stat=,comm='])).stdout.split('\n')
-      .map(l => l.trim().match(/^(\d+)\s+(\d+)\s+(\S+)\s+(\S+)\s+(.+)$/)).filter(Boolean)
-      .map(([, pid, ppid, tty, stat, comm]) => ({ pid, ppid, tty, fg: stat.includes('+'), prog: path.basename(comm) }))
+  try {
+    procs = (await run('ps', ['-axo', 'uid=,pid=,ppid=,tty=,stat=,comm='])).stdout.split('\n')
+      .map(l => l.trim().match(/^(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(\S+)\s+(.+)$/)).filter(Boolean)
+      .filter(([, uid]) => Number(uid) === process.getuid())
+      .map(([, , pid, ppid, tty, stat, comm]) => ({ pid, ppid, tty, fg: stat.includes('+'), prog: path.basename(comm) }))
     await realNames(procs)
   } catch {}
   // The agent in a pane: the foreground claude/codex/agy process on the pane's terminal, not
@@ -426,6 +433,19 @@ async function doScan() {
     agents.set(top.pid, { pid: top.pid, prog, kind: 'tmux', pane, cwd, info: `tmux ${sess}  ${tilde(cwd)}`,
       base: `${clean(sess)}${dup ? `.${win}.${idx}` : ''}/${prog}`, alias: agents.get(top.pid)?.alias })
     if (fresh) event(`+ ${SELF}/${clean(sess)}/${prog} (${idOf(top.pid)}) here`)
+  }
+  // One foreground agent per terminal. Skip headless app servers and helpers.
+  // Mark real terminal sessions so a direct Codex caller wins over cwd guessing.
+  const terminals = new Set(panes.map(p => p[5]?.replace('/dev/', '')))
+  for (const p of procs) {
+    if (!p.fg || p.tty.startsWith('?') || terminals.has(p.tty) || !AGENTS.includes(p.prog)) continue
+    terminals.add(p.tty)
+    if (!agents.has(p.pid)) {
+      const cwd = await cwdOf(p.pid)
+      if (!agents.has(p.pid) && isMine(p.pid)) register(p.pid, p.prog, cwd)
+    }
+    const a = agents.get(p.pid)
+    if (a) a.terminal = true
   }
   // Gone, or the pid now belongs to another program (reused): forget it.
   const running = new Map(procs.map(p => [p.pid, p.prog]))
@@ -464,9 +484,9 @@ async function identify(q) {
   const c = caller(chain)
   if (!c || !/^\d+$/.test(c.pid)) return null
   if (!agents.has(c.pid)) await scan()
-  // Codex may run commands from a shared background process: take the Codex pane in this folder.
-  if (c.prog === 'codex' && !(agents.get(c.pid)?.kind === 'tmux' && agents.get(c.pid).cwd === q.pwd)) {
-    const here = [...agents.values()].filter(a => a.kind === 'tmux' && a.prog === 'codex' && a.cwd === q.pwd)
+  // Codex may run commands from a shared background process: use a unique Codex terminal in this folder.
+  if (c.prog === 'codex' && !agents.get(c.pid)?.terminal && agents.get(c.pid)?.kind !== 'tmux') {
+    const here = [...agents.values()].filter(a => (a.kind === 'tmux' || a.terminal) && a.prog === 'codex' && a.cwd === q.pwd)
     if (here.length === 1) return here[0]
   }
   if (!agents.has(c.pid)) register(c.pid, c.prog, (await cwdOf(c.pid)) ?? q.pwd)
@@ -643,12 +663,27 @@ async function flush(a) {
 // previous daemon's keys, which are gone with it.
 const msgOf = x => x.plain ?? opened(JSON.parse(Buffer.from(x.env, 'base64').toString()))
 const sizeOf = x => x.env?.length ?? JSON.stringify(x.plain).length
+// Only local metadata reaches the desktop. No shell, terminal writes, or input.
+// Keep notification failures independent of queueing and delivery receipts.
+function alertMailbox(a) {
+  if (process.env.TT_NOTIFY === '0' || a?.kind !== 'mailbox' || !AGENTS.includes(a.prog)) return
+  const now = Date.now()
+  if (now - (a.alerted ?? 0) < 60_000) return
+  a.alerted = now
+  const text = `Mail for PID ${a.pid}. Run textto mailbox in that session.`
+  const mac = process.platform === 'darwin'
+  const args = mac ? ['-e', `display notification "${text}" with title "textto"`] : ['textto', text]
+  run(mac ? 'osascript' : 'notify-send', args, { timeout: 3000 })
+    .catch(() => event(`desktop alert unavailable for ${idOf(a.pid)}`))
+}
+
 function toMailbox(pid, m, why, { retry = false, ping = false, held = false } = {}) {  // retry: type it in later; ping: as one line; held: by mailbox mode
   const box = (mail.get(pid) ?? []).filter(x => Date.now() - x.at < MAIL_MS)
   if (box.reduce((n, x) => n + sizeOf(x), 0) + m.env.length > MAIL_BYTES)
     throw new Error(`mailbox full (${MAIL_BYTES / 1024} KB unread); it has to run "textto mailbox" first`)
   box.push({ id: m.id, from: m.from, env: m.env, at: Date.now(), retry, ping, held, why })
   mail.set(pid, box)
+  if (!flows.has(pid) && !isNotice(m.from)) alertMailbox(agents.get(pid))
   return `queued in ${aliasOf(pid)}'s mailbox (${why})`
 }
 
@@ -1200,7 +1235,7 @@ async function handle(method, p, q, body, signal) {
       return { code: 200, text: `mode: ${modeText(me)}\n` }
     }
     case 'GET /whois': return me ? { code: 200, text: `${aliasOf(me.pid)}  (${idOf(me.pid)})  ${modeText(me)}; ${(mail.get(me.pid) ?? []).length} unread\n` } : { code: 404, text: "can't detect who you are; run this from inside an agent session\n" }
-    case 'GET /who': return { code: 200, text: await whoText(me) }
+    case 'GET /who': await scan(); return { code: 200, text: await whoText(me) }
     case 'GET /usage': return { code: 200, text: await usageReport(me, q) }
     case 'POST /model': return modelReport(me, q)
     case 'GET /status': return { code: 200, text: status() }
@@ -1439,8 +1474,13 @@ start_daemon() {
   name=$(printf '%s' "${TT_NODE:-$(hostname -s | tr 'A-Z' 'a-z')}" | tr -c 'A-Za-z0-9_.-' '_')
   mkdir -p "$RUN"; chmod 700 "$RUN"
   # The daemon's code is fed on stdin, so not even it is written to disk.
+  # Start a separate session even on macOS, where setsid(1) is absent.
+  # Otherwise a terminal runner can kill the daemon with the caller's group.
   write_daemon | TT_NODE=$name TT_RUN=$RUN TT_AGENTS=$AGENTS TT_VERSION=$VERSION \
-    nohup $(command -v setsid || true) "$node" --input-type=module - > /dev/null 2>&1 &
+    "$node" -e '
+      const child = require("node:child_process").spawn(process.execPath,
+        ["--input-type=module", "-"], { detached: true, stdio: [0, "ignore", "ignore"] })
+      child.unref()'
   local i
   for i in $(seq 1 20); do alive && return 0; sleep 0.25; done
   die "the daemon did not start"
@@ -1617,8 +1657,26 @@ case "${1:-}" in
     rc=0
     printf '%s' "$text" | call POST "/$([ "$cmd" = wait ] && echo wait || echo send)?$q" - || rc=$?
     exit "$rc" ;;
-  mailbox|inbox) case "${2:-}" in ""|--all|--peek) ;; *) die "usage: textto mailbox [--all | --peek]" ;; esac
-    up; out=$(call GET "/mailbox?$(identity)$(case "${2:-}" in --all) echo '&all=1' ;; --peek) echo '&peek=1' ;; esac)") || die "$out"
+  mailbox|inbox)
+    option=""
+    case "${2:-}" in
+      "") ;;
+      --all) option='&all=1' ;;
+      --peek) option='&peek=1' ;;
+      --wait) [[ "${3:-}" =~ ^[1-9][0-9]*$ ]] || die "mailbox --wait needs positive seconds" ;;
+      *) die "usage: textto mailbox [--all | --peek | --wait SECONDS]" ;;
+    esac
+    up; q=$(identity)
+    if [ "${2:-}" = --wait ]; then
+      deadline=$((SECONDS + $3))
+      while :; do
+        count=$(call GET "/unread?$q") || die "cannot check mailbox"
+        [ "$count" = 0 ] || break
+        [ "$SECONDS" -lt "$deadline" ] || { echo "(mailbox wait timed out)"; exit 1; }
+        sleep 1
+      done
+    fi
+    out=$(call GET "/mailbox?$q$option") || die "$out"
     [ -n "$out" ] && printf '%s\n' "$out" || echo "(mailbox empty)" ;;
   rename) [ $# -eq 2 ] || die "usage: textto rename NAME   (or rename \"\" for the default)"
     up; call POST "/rename?$(identity)&name=$(urlencode "$2")" ;;

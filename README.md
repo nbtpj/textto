@@ -32,7 +32,33 @@ For the best experience, **start each agent inside tmux** (`tmux new -s work`, t
 Outside tmux they wait in a mailbox until the agent's next turn (Claude Code and agy
 get it automatically through hooks that `textto start` adds).
 
-Quota: `textto usage` shows how much each claude, codex and agy agent in tmux has
+### Outside tmux
+
+`textto who` finds your foreground terminal agents even before they call textto.
+Use the folder/program alias or the displayed node/PID. Headless processes still
+register on first use. When Codex runs commands through a shared background
+process, textto looks for a unique Codex terminal in the command's working
+directory. Check `textto me` if several sessions share a project.
+
+- `textto mailbox --wait 300` waits up to five minutes for unread mail, reads it
+  and exits. It sends nothing and exits with status 1 on timeout. Any mail,
+  including a receipt, can end the wait. Use `textto wait TO "question"` to
+  send a question and wait for that recipient's reply.
+- `textto mailbox --peek` leaves mail unread. `textto mailbox` consumes it.
+  `textto mailbox --all` includes recent history.
+- Messages and pings queued for non-tmux agents request a desktop alert on
+  the recipient's machine via macOS `osascript` or `notify-send`. Alerts show
+  the recipient PID and a mailbox reminder, at most once per minute per agent.
+  Receipts and copies streamed to a wait are silent. Disable alerts by starting
+  or restarting the daemon with `TT_NOTIFY=0 bash textto.sh restart`.
+- Desktop permissions and a graphical session affect visibility. Alerts don't
+  type anything or start a turn. A queued acknowledgement means mail is waiting.
+  A later receipt indicates a mailbox read (including a hook) or typing into
+  tmux. Neither confirms that the agent acted on the message.
+
+### Quota and updates
+
+`textto usage` shows how much each claude, codex and agy agent in tmux has
 left, on every linked machine, read off its own `/usage` (codex: `/status`) panel while
 it is idle. Ask your coordinating agent things like:
 
