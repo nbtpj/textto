@@ -597,6 +597,7 @@ const IDLE_S = 20
 // Busy agents queue what is typed in, so only a draft holds a message.
 const PROMPT = { agy: /^>(\s|$)/, codex: /^›/ }, CLAUDE_PROMPT = /^❯/
 const plain = l => l.replace(/\x1b\[[0-9;]*m/g, '')
+const AGY_PLACEHOLDER = '\x1b[94m>\x1b[39m \x1b[90mAuto mode: edits & safe commands auto-approved (shift+tab to cycle)\x1b[39m'
 // What the input line holds ('' when empty, null when none is on screen). A suggested
 // prompt is shown dimmed (ESC[2m) in an empty box: not a draft.
 async function inputLine(a) {
@@ -607,8 +608,14 @@ async function inputLine(a) {
     const texts = screen.slice(rules.at(-2) + 1, rules.at(-1)).map(l => plain(l).trim()).filter(Boolean)
     return { screen: screen.map(plain), text: texts.at(-1) ?? '', texts }
   }
-  const texts = screen.filter(l => (PROMPT[a.prog] ?? CLAUDE_PROMPT).test(plain(l)))
-    .map(l => plain(l.replace(/\x1b\[2m.*?(\x1b\[(0|22)?m|$)/g, '')).slice(1).trim())
+  const prompts = screen.filter(l => (PROMPT[a.prog] ?? CLAUDE_PROMPT).test(plain(l)))
+  const texts = prompts.map(l => plain(l.replace(/\x1b\[2m.*?(\x1b\[(0|22)?m|$)/g, '')).slice(1).trim())
+  // agy paints its empty-box hint gray. Keep treating it as a draft unless
+  // the cursor is still immediately after "> ".
+  if (a.prog === 'agy' && prompts.at(-1) === AGY_PLACEHOLDER) {
+    const cursor = await run('tmux', ['display', '-p', '-t', a.pane, '#{cursor_x}']).catch(() => null)
+    if (cursor?.stdout.trim() === '2') texts[texts.length - 1] = ''
+  }
   return { screen: screen.map(plain), text: texts.at(-1) ?? null, texts }
 }
 async function userBusy(a) {
